@@ -1,0 +1,9 @@
+# ignore special macOS files
+.DS_Store
+
+# ignore other files
+osm-routes.files
+
+# ignore directories
+binaries/
+uploads/
