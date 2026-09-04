@@ -10,6 +10,6 @@ require (
 require (
 	github.com/DataDog/czlib v0.0.0-20260429183542-0a71558fab14 // indirect
 	github.com/paulmach/protoscan v0.2.1 // indirect
-	go.mongodb.org/mongo-driver/v2 v2.8.1 // indirect
+	go.mongodb.org/mongo-driver/v2 v2.8.2 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 )
