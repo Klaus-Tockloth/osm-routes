@@ -6,7 +6,7 @@
 #
 # Releases:
 # - v1.0.0 - 2026-08-25: first release
-# - v1.1.0 - 2026-09-04: test run added
+# - v1.1.0 - 2026-11-25: test run added
 # ------------------------------------
 
 # set -o xtrace
@@ -32,7 +32,7 @@ go version
 go build -v
 
 # test application
-# go test -v ./...
+go test -v ./...
 
 # compile 'darwin' (macOS)
 env GOOS=darwin GOARCH=arm64 go build -v -o binaries/darwin-arm64/osm-routes

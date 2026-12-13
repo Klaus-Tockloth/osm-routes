@@ -9,10 +9,72 @@ import (
 	"unicode/utf8"
 )
 
-var (
-	nodeToNodeRegex = regexp.MustCompile(`^\w{1,4}\s*[-–—]\s*\w{1,4}$`)
-	distRegex       = regexp.MustCompile(`^([\d\.,]+)\s*(km|m|miles|mi)?$`)
-)
+var distRegex = regexp.MustCompile(`^([\d\.,]+)\s*(km|m|miles|mi)?$`)
+
+// validRoutes definiert alle unterstützten OSM route=*-Kategorien.
+var validRoutes = map[string]bool{
+	"hiking":         true,
+	"foot":           true,
+	"walking":        true,
+	"bicycle":        true,
+	"mtb":            true,
+	"horse":          true,
+	"inline_skates":  true,
+	"canoe":          true,
+	"running":        true,
+	"fitness_trail":  true,
+	"nordic_walking": true,
+	"ski":            true,
+	"piste":          true,
+}
+
+// inactiveRouteStates listet Statuswerte inaktiver oder geplanter Routen für die Vererbung.
+var inactiveRouteStates = map[string]bool{
+	"proposed":     true,
+	"disused":      true,
+	"abandoned":    true,
+	"construction": true,
+	"removed":      true,
+	"dismantled":   true,
+	"razed":        true,
+}
+
+// validPisteTypes listet zulässige OSM piste:type-Werte.
+var validPisteTypes = map[string]bool{
+	"downhill":   true,
+	"nordic":     true,
+	"skitour":    true,
+	"sled":       true,
+	"hike":       true,
+	"sleigh":     true,
+	"ice_skate":  true,
+	"snow_park":  true,
+	"playground": true,
+	"fatbike":    true,
+	"connection": true,
+}
+
+// validPisteDifficulties listet zulässige OSM piste:difficulty-Werte.
+var validPisteDifficulties = map[string]bool{
+	"novice":       true,
+	"easy":         true,
+	"intermediate": true,
+	"advanced":     true,
+	"expert":       true,
+	"freeride":     true,
+	"extreme":      true,
+}
+
+// validPisteGroomings listet zulässige OSM piste:grooming-Werte.
+var validPisteGroomings = map[string]bool{
+	"classic":         true,
+	"skating":         true,
+	"classic+skating": true,
+	"mogul":           true,
+	"backcountry":     true,
+	"scooter":         true,
+	"no":              true,
+}
 
 // junctionKeywords listet alle bekannten Knotenpunkt-Bezeichnungen auf.
 var junctionKeywords = []string{
@@ -24,6 +86,184 @@ var junctionKeywords = []string{
 	"point-nœud", "point-noeud", "point nœud", "point noeud",
 	"cycle node", "walking node", "junction", "node",
 	"kp.", "kp", "pn.", "pn",
+}
+
+// parseRouteTypes zerlegt Semikolon-getrennte route=*-Werte in eindeutige, zulässige Modi.
+// Synonyme derselben Relation (foot/walking/hiking sowie ski/piste) werden dedupliziert,
+// während unterschiedliche Modi (z. B. hiking;bicycle) getrennt erhalten bleiben.
+func parseRouteTypes(raw string) []string {
+	if strings.TrimSpace(raw) == "" {
+		return nil
+	}
+
+	parts := strings.Split(raw, ";")
+	var result []string
+	seen := make(map[string]bool, len(parts))
+	hikingIdx := -1
+	pisteIdx := -1
+
+	for _, part := range parts {
+		rt := strings.ToLower(strings.TrimSpace(part))
+		if !validRoutes[rt] || seen[rt] {
+			continue
+		}
+		seen[rt] = true
+
+		switch rt {
+		case "hiking", "foot", "walking":
+			if hikingIdx >= 0 {
+				if rt == "hiking" {
+					result[hikingIdx] = "hiking"
+				}
+				continue
+			}
+			hikingIdx = len(result)
+			result = append(result, rt)
+		case "piste", "ski":
+			if pisteIdx >= 0 {
+				if rt == "piste" {
+					result[pisteIdx] = "piste"
+				}
+				continue
+			}
+			pisteIdx = len(result)
+			result = append(result, rt)
+		default:
+			result = append(result, rt)
+		}
+	}
+
+	return result
+}
+
+// extractNetworkTokens zerlegt ein network-Tag an Standard-Trennzeichen in Kleinbuchstaben-Tokens.
+func extractNetworkTokens(net string) []string {
+	if strings.TrimSpace(net) == "" {
+		return nil
+	}
+	return strings.FieldsFunc(strings.ToLower(net), func(r rune) bool {
+		return unicode.IsSpace(r) || r == ';' || r == ',' || r == '/' || r == '|'
+	})
+}
+
+// isLongDistanceNetwork prüft, ob ein network-Tag eine internationale oder nationale Ebene enthält.
+func isLongDistanceNetwork(net string) bool {
+	for _, tok := range extractNetworkTokens(net) {
+		switch tok {
+		case "iwn", "icn", "ihn", "iin", "nwn", "ncn", "nhn", "nin":
+			return true
+		}
+	}
+	return false
+}
+
+// isNodeEndpointRef prüft, ob ein String eine plausible Knotenpunkt-Kennung ist
+// (1–4 alphanumerische ASCII-Zeichen mit 1–3 Ziffern, z. B. "01", "7", "12a", "KP01").
+func isNodeEndpointRef(s string) bool {
+	s = strings.TrimSpace(s)
+	if len(s) == 0 || len(s) > 4 {
+		return false
+	}
+	digits := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			digits++
+		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'):
+			// Erlaubte Buchstaben (z. B. "12a", "K1", "KP01")
+		default:
+			return false
+		}
+	}
+	return digits >= 1 && digits <= 3
+}
+
+// isNodeToNodeRef prüft, ob ein String eine Knoten-zu-Knoten-Verbindung darstellt (z. B. "01-02", "12 – 34").
+func isNodeToNodeRef(s string) bool {
+	s = strings.TrimSpace(s)
+	sepIdx := -1
+	sepLen := 0
+	for i, r := range s {
+		if r == '-' || r == '–' || r == '—' {
+			if sepIdx != -1 {
+				return false
+			}
+			sepIdx = i
+			sepLen = utf8.RuneLen(r)
+		}
+	}
+	if sepIdx <= 0 || sepIdx+sepLen >= len(s) {
+		return false
+	}
+	return isNodeEndpointRef(s[:sepIdx]) && isNodeEndpointRef(s[sepIdx+sepLen:])
+}
+
+// isInactiveRouteState prüft, ob ein state-Tag einen geplanten oder inaktiven Zustand enthält.
+func isInactiveRouteState(state string) bool {
+	if strings.TrimSpace(state) == "" {
+		return false
+	}
+	for _, tok := range extractNetworkTokens(state) {
+		if inactiveRouteStates[tok] {
+			return true
+		}
+	}
+	return false
+}
+
+// normalizePisteType liefert den ersten gültigen piste:type-Wert (inkl. Semikolon-Unterstützung).
+func normalizePisteType(raw string) string {
+	for _, part := range strings.Split(raw, ";") {
+		clean := strings.ToLower(strings.TrimSpace(part))
+		if validPisteTypes[clean] {
+			return clean
+		}
+	}
+	return ""
+}
+
+// normalizePisteDifficulty liefert den ersten gültigen piste:difficulty-Wert.
+func normalizePisteDifficulty(raw string) string {
+	for _, part := range strings.Split(raw, ";") {
+		clean := strings.ToLower(strings.TrimSpace(part))
+		if validPisteDifficulties[clean] {
+			return clean
+		}
+	}
+	return ""
+}
+
+// normalizePisteGrooming normalisiert piste:grooming-Werte (inkl. classic;skating -> classic+skating).
+func normalizePisteGrooming(raw string) string {
+	clean := strings.ToLower(strings.TrimSpace(raw))
+	if clean == "" {
+		return ""
+	}
+	if validPisteGroomings[clean] {
+		return clean
+	}
+
+	var hasClassic, hasSkating bool
+	var firstValid string
+	for _, part := range strings.FieldsFunc(clean, func(r rune) bool {
+		return r == ';' || r == '+' || r == ',' || unicode.IsSpace(r)
+	}) {
+		switch part {
+		case "classic":
+			hasClassic = true
+		case "skating":
+			hasSkating = true
+		}
+		if firstValid == "" && validPisteGroomings[part] {
+			firstValid = part
+		}
+	}
+
+	if hasClassic && hasSkating {
+		return "classic+skating"
+	}
+	return firstValid
 }
 
 // sanitizeJunctionName bereinigt Name von redundanten Präfixen und Suffixen.
@@ -111,7 +351,7 @@ func isPureReference(s, ref string) bool {
 	return hasDigit && alphaCount <= 2
 }
 
-// stripJunctionPrefixAndRef angepasst für Zifferngrenzen ohne Separator
+// stripJunctionPrefixAndRef angepasst für Zifferngrenzen ohne Separator.
 func stripJunctionPrefixAndRef(s, ref string) string {
 	remainder := strings.TrimSpace(s)
 
@@ -228,7 +468,7 @@ func trimLeadingSeparators(s string) string {
 	return strings.TrimLeftFunc(s, isSeparatorRune)
 }
 
-// normalizeOSMCSymbol angepasst zur Tolerierung von Trailing-Colons
+// normalizeOSMCSymbol normalisiert OSM-Wegmarkierungen unter Tolerierung von Trailing-Colons.
 func normalizeOSMCSymbol(s string) (string, bool) {
 	s = strings.TrimSpace(s)
 	if s == "" {

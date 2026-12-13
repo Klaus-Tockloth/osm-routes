@@ -3,30 +3,37 @@ Purpose:
 - osm routes & node networks
 
 Description:
-- Ableitung von Routen und Knotenpunktnetzwerken (Punkte + Linien) aus OSM PBF.
+- Ableitung von Routen, Wintersportpisten (Relationen + Waysets) und Knotenpunktnetzwerken
+  (Punkte + Linien) aus OSM PBF.
 - Verwendet einen speichereffizienten Multi-Pass-Ansatz mit Multi-Core PBF-Dekodierung.
 - Attribut-Vererbung für Superrouten (Lösung 2):
 	Übergeordnete Relationen (z. B. EuroVelo, D-Netz) vererben 'superroute_ref',
-	'superroute_name', 'superroute_network', 'symbol' und 'colour' hierarchisch auf
-	ihre Sub-Relationen (Etappen). Superrouten werden nicht als Geometrie exportiert;
-	dadurch entstehen 0 % Geometrie-Duplikate und Kachelüberläufe in Tilemaker.
+	'superroute_name', 'superroute_network', 'symbol', 'colour', 'operator', 'state'
+	und 'piste_*' deterministisch (BFS) auf ihre Sub-Relationen (Etappen).
+	Hybride Superrouten exportieren ausschließlich direkte Ways ohne Abdeckung durch
+	Sub-Relationen (0 % Geometrie-Duplikate).
+- Unterstützt Semikolon-getrennte Mehrfach-Routen (z. B. route=hiking;bicycle) sowie
+  Way-basierte Wintersportpisten (piste:type=*) als zusammenhängende Waysets.
 - Automatische Ref-Synthese für Knotenpunkt-Verbindungen (from-to / note).
 - Way-Chaining zur Verschmelzung zusammenhängender OSM-Ways zu durchgehenden Linienzügen.
 - Rundet Koordinaten auf exakt 7 Nachkommastellen (native OSM-Präzision).
-- Erhält den vollständigen Funktions- und Attributumfang (Properties) inklusive 'ele', 'note' etc.
 - Unterstützt Knotenpunkte mit Mehrfachrollen (Rad-, Wander-, Reit- und Skateknoten).
 - Gibt getrennte, Streaming-basierte Line-Delimited GeoJSON (.jsonl)-Dateien für Tilemaker aus.
-- Speichert 'osm_id' als String, um INT32-Bereichsüberläufe in Tilemaker zu verhindern.
+- Speichert 'osm_id' als String (Waysets mit Präfix 'w'), um Kollisionen und INT32-Überläufe zu verhindern.
 
 Releases:
 - v1.0.0 - 2026-08-25:  initial release
 - v1.1.0 - 2026-09-04:  Multi-Core-Support, Way-Chaining, Streaming-Export (.jsonl), 7-Dezimalstellen-Rundung,
                         Trennung von Routes & Junctions, Feature-Wiederherstellung, Pass-3-Performance-Fix,
-					    Dual-Junction-Support, hierarchische Superrouten-Auflösung, vollständige Attribut-Synthese,
-                        Höhenangaben ('ele') an Knotenpunkten, Reit-/Skate-Netzwerke, Outdoor-Sportarten
-                        Umstellung der Superrouten auf Attribut-Vererbung (Lösung 2): Keine Geometrie-Duplizierung,
-                        Vererbung von 'superroute_ref', 'superroute_name', 'superroute_network', 'symbol' und 'colour'
-                        auf Sub-Relationen, optimierte Zoomstufen-Berechnung, osm_id wird als String serialisiert
+                        Dual-Junction-Support, hierarchische Superrouten-Auflösung, vollständige Attribut-Synthese,
+                        Höhenangaben ('ele') an Knotenpunkten, Reit-/Skate-Netzwerke, Outdoor-Sportarten,
+                        Superrouten-Attributvererbung (Lösung 2), osm_id als String
+- v1.2.0 - 2026-11-25:  Waymarked-Trails-Parität: Semikolon-Splitting für route=*, route_master-Fallback,
+                        Standalone-Wintersportpisten (piste:type=*) als Waysets inkl. piste_type/piste_difficulty/
+                        piste_grooming & Relation-Backfill, deterministische BFS-Vererbung inkl. state & hybrider
+                        Superrouten, Token-basiertes Netzwerk-Zoom-Matching, vollständige Knotenpunkt-Netzkürzel,
+                        PBF-Scanner-Fehlerprüfung
+- v1.3.0 - 2026-12-10:  Bounding-Box (bbox) hinzugefügt
 
 Copyright:
 - © 2026 | Klaus Tockloth
@@ -38,30 +45,31 @@ Contact:
 - klaus.tockloth@googlemail.com
 
 Remarks:
-- Optimiert für den direkten Import in Tilemaker (keine Tippecanoe-Spezifika, getrennte Layer-Dateien).
+- Extrahiert alle unterstützten Routenkategorien; Zielgruppen-Filterung erfolgt nachgelagert in Tilemaker.
 */
 
 // main package
 package main
 
 import (
+	"cmp"
 	"flag"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 )
 
 var (
 	progName    = os.Args[0]
-	progVersion = "v1.1.0"
-	progDate    = "2026-09-04"
+	progVersion = "v1.3.0"
+	progDate    = "2026-12-10"
 	progPurpose = "osm routes & node networks"
-	progInfo    = "Ableitung von Routen & Knotennetzwerken mit Superrouten-Attributvererbung, Way-Chaining & .jsonl-Streaming."
+	progInfo    = "Ableitung von Routen, Wintersport-Waysets & Knotennetzwerken mit Superrouten-Vererbung, Way-Chaining & .jsonl-Streaming."
 )
 
 func main() {
@@ -82,27 +90,36 @@ func main() {
 	// --------------------------------------------------------------------------
 	log.Println("[1/4] Scanne Routen-Relationen & vererbe Superrouten-Attribute...")
 	t1 := time.Now()
-	routes, neededWayIDs := extractRouteRelations(inputPBF, numWorkers, stats)
+	routes, neededWayIDs, pisteRelWayIDs, err := extractRouteRelations(inputPBF, numWorkers, stats)
+	if err != nil {
+		log.Fatalf("Fehler in Pass 1 (Relationen): %v", err)
+	}
 	stats.DurationPass1 = time.Since(t1)
-	log.Printf("      Gefundene Routen: %d (Superrouten: %d, Leaf-Routen: %d, Knotennetz: %d), Benötigte Ways: %d (Dauer: %v)\n",
-		stats.ValidRoutesFound, stats.SuperroutesFound, len(routes), stats.NodeNetworkRoutes, len(neededWayIDs), stats.DurationPass1.Round(time.Millisecond))
+	log.Printf("      Gefundene Routen: %d (Superrouten: %d, Hybride: %d, Leaf-Einträge: %d, Knotennetz: %d), Benötigte Ways: %d (Dauer: %v)\n",
+		stats.ValidRoutesFound, stats.SuperroutesFound, stats.HybridSuperroutes, len(routes), stats.NodeNetworkRoutes, len(neededWayIDs), stats.DurationPass1.Round(time.Millisecond))
 
 	// --------------------------------------------------------------------------
-	// Pass 2: Way-Segmente auflösen
+	// Pass 2: Way-Segmente & Standalone-Wintersportpisten auflösen
 	// --------------------------------------------------------------------------
-	log.Println("[2/4] Scanne Way-Segmente...")
+	log.Println("[2/4] Scanne Way-Segmente & Standalone-Wintersportpisten...")
 	t2 := time.Now()
-	wayNodeMap, neededNodeIDs := extractWayNodes(inputPBF, neededWayIDs, numWorkers, stats)
+	wayNodeMap, neededNodeIDs, routes, err := extractWayNodesAndPistes(inputPBF, neededWayIDs, pisteRelWayIDs, routes, numWorkers, stats)
+	if err != nil {
+		log.Fatalf("Fehler in Pass 2 (Ways/Pisten): %v", err)
+	}
 	stats.DurationPass2 = time.Since(t2)
-	log.Printf("      Aufgelöste Ways: %d, Benötigte eindeutige Nodes: %d (Dauer: %v)\n",
-		len(wayNodeMap), len(neededNodeIDs), stats.DurationPass2.Round(time.Millisecond))
+	log.Printf("      Aufgelöste Relations-Ways: %d, Standalone-Pisten-Ways: %d (%d Waysets), Benötigte eindeutige Nodes: %d (Dauer: %v)\n",
+		stats.WaysResolved, stats.StandalonePisteWays, stats.PisteWaysetsCreated, len(neededNodeIDs), stats.DurationPass2.Round(time.Millisecond))
 
 	// --------------------------------------------------------------------------
 	// Pass 3: Node-Koordinaten & Knotenpunkt-Objekte auflösen
 	// --------------------------------------------------------------------------
 	log.Println("[3/4] Scanne Node-Koordinaten & Knotenpunkte (7 Dezimalstellen)...")
 	t3 := time.Now()
-	nodeCoords, junctionNodes := extractNodesAndJunctions(inputPBF, neededNodeIDs, numWorkers, stats)
+	nodeCoords, junctionNodes, err := extractNodesAndJunctions(inputPBF, neededNodeIDs, numWorkers, stats)
+	if err != nil {
+		log.Fatalf("Fehler in Pass 3 (Nodes): %v", err)
+	}
 	stats.DurationPass3 = time.Since(t3)
 	log.Printf("      Aufgelöste Way-Nodes: %d, Gefundene Knotenpunkte: %d (Dauer: %v)\n",
 		len(nodeCoords), len(junctionNodes), stats.DurationPass3.Round(time.Millisecond))
@@ -110,6 +127,7 @@ func main() {
 	// --------------------------------------------------------------------------
 	// Pass 4: Way-Chaining & Streaming-Export
 	// --------------------------------------------------------------------------
+
 	log.Println("[4/4] Führe Way-Chaining durch und schreibe .jsonl Streams...")
 	t4 := time.Now()
 
@@ -210,7 +228,7 @@ func printDetailedStatistics(stats *RouteStats, inputPath, routesPath, junctions
 	totalDuration := time.Since(stats.StartTime)
 
 	fmt.Println("\n================================================================================")
-	fmt.Println("                 KONTROLLSTATISTIK & BERICHT (v1.5.0)                           ")
+	fmt.Printf("                 KONTROLLSTATISTIK & BERICHT (%s)\n", progVersion)
 	fmt.Println("================================================================================")
 	fmt.Printf("Eingabedatei         : %s\n", inputPath)
 	fmt.Printf("Routen-Ausgabe       : %s (%.2f MB)\n", routesPath, float64(stats.RoutesOutputFileSize)/(1024*1024))
@@ -220,20 +238,22 @@ func printDetailedStatistics(stats *RouteStats, inputPath, routesPath, junctions
 
 	fmt.Println("1. LAUFZEITEN NACH DURCHLAUF (PASSES):")
 	fmt.Printf("  - Pass 1 (Relationen)   : %10v (%4.1f%%)\n", stats.DurationPass1.Round(time.Millisecond), 100*float64(stats.DurationPass1)/float64(totalDuration))
-	fmt.Printf("  - Pass 2 (Ways)         : %10v (%4.1f%%)\n", stats.DurationPass2.Round(time.Millisecond), 100*float64(stats.DurationPass2)/float64(totalDuration))
+	fmt.Printf("  - Pass 2 (Ways/Pisten)  : %10v (%4.1f%%)\n", stats.DurationPass2.Round(time.Millisecond), 100*float64(stats.DurationPass2)/float64(totalDuration))
 	fmt.Printf("  - Pass 3 (Nodes)        : %10v (%4.1f%%)\n", stats.DurationPass3.Round(time.Millisecond), 100*float64(stats.DurationPass3)/float64(totalDuration))
 	fmt.Printf("  - Pass 4 (Export/Chain) : %10v (%4.1f%%)\n", stats.DurationPass4.Round(time.Millisecond), 100*float64(stats.DurationPass4)/float64(totalDuration))
 	fmt.Println("--------------------------------------------------------------------------------")
 
 	fmt.Println("2. ELEMENT- & AUFLÖSUNGSSTATISTIK:")
-	fmt.Printf("  - Relationen gesamt     : %10d (Gültig: %d, davon Superrouten: %d, Leaf-Routen: %d)\n",
-		stats.TotalRelationsRead, stats.ValidRoutesFound, stats.SuperroutesFound, stats.LeafRoutesFound)
+	fmt.Printf("  - Relationen gesamt     : %10d (Gültig: %d, Superrouten: %d, Hybride: %d)\n",
+		stats.TotalRelationsRead, stats.ValidRoutesFound, stats.SuperroutesFound, stats.HybridSuperroutes)
 	fmt.Printf("  - Knotennetz-Routen     : %10d\n", stats.NodeNetworkRoutes)
-	fmt.Printf("  - Way-Referenzen        : %10d (Benötigt: %d eindeutig)\n",
+	fmt.Printf("  - Way-Referenzen (Rel.) : %10d (Benötigt: %d eindeutig)\n",
 		stats.TotalWayMemberRefs, stats.UniqueWayIDsNeeded)
-	fmt.Printf("  - Ways aufgelöst        : %10d / %d (%5.2f%%, Fehlt: %d)\n",
+	fmt.Printf("  - Relations-Ways gelöst : %10d / %d (%5.2f%%, Fehlt: %d)\n",
 		stats.WaysResolved, stats.UniqueWayIDsNeeded,
 		calcPercentage(stats.WaysResolved, stats.UniqueWayIDsNeeded), stats.WaysMissing)
+	fmt.Printf("  - Standalone-Pisten     : %10d Ways -> %d Waysets\n",
+		stats.StandalonePisteWays, stats.PisteWaysetsCreated)
 	fmt.Printf("  - Node-Referenzen       : %10d (Benötigt: %d eindeutig)\n",
 		stats.TotalNodeMemberRefs, stats.UniqueNodeIDsNeeded)
 	fmt.Printf("  - Nodes aufgelöst       : %10d / %d (%5.2f%%, Fehlt: %d)\n",
@@ -261,8 +281,8 @@ func printDetailedStatistics(stats *RouteStats, inputPath, routesPath, junctions
 	printSortedMap(stats.JunctionsByType, stats.JunctionNodesFound)
 	fmt.Println("--------------------------------------------------------------------------------")
 
-	fmt.Println("5. ROUTENTYPEN (route=*):")
-	printSortedMap(stats.RouteTypes, stats.ValidRoutesFound)
+	fmt.Println("5. ROUTENTYPEN (route=* inkl. Pisten-Waysets):")
+	printSortedMap(stats.RouteTypes, sumMapValues(stats.RouteTypes))
 	fmt.Println("--------------------------------------------------------------------------------")
 
 	fmt.Println("6. NETZWERKHIERARCHIE (network=*):")
@@ -270,7 +290,8 @@ func printDetailedStatistics(stats *RouteStats, inputPath, routesPath, junctions
 	fmt.Println("--------------------------------------------------------------------------------")
 
 	fmt.Println("7. EXPORT-ERGEBNIS (Tilemaker .jsonl):")
-	fmt.Printf("  - Routen exportiert     : %10d (%5.2f%% der Leaf-Routen)\n", stats.RoutesExported, calcPercentage(stats.RoutesExported, stats.LeafRoutesFound))
+	fmt.Printf("  - Routen exportiert     : %10d (%5.2f%% von %d Kandidaten)\n",
+		stats.RoutesExported, calcPercentage(stats.RoutesExported, stats.LeafRoutesFound), stats.LeafRoutesFound)
 	fmt.Printf("  - Superrouten vererbt   : %10d (0%% Geometrie-Duplikate)\n", stats.SuperroutesFound)
 	fmt.Printf("  - Knoten exportiert     : %10d\n", stats.JunctionsExported)
 	fmt.Printf("  - Routen außerhalb PBF  : %10d\n", stats.RoutesSkipped)
@@ -285,17 +306,28 @@ func calcPercentage(part, total int) float64 {
 	return (float64(part) / float64(total)) * 100.0
 }
 
+func sumMapValues(m map[string]int) int {
+	total := 0
+	for _, v := range m {
+		total += v
+	}
+	return total
+}
+
 func printSortedMap(m map[string]int, total int) {
 	type kv struct {
 		Key   string
 		Value int
 	}
-	var sorted []kv
+	sorted := make([]kv, 0, len(m))
 	for k, v := range m {
 		sorted = append(sorted, kv{Key: k, Value: v})
 	}
-	sort.Slice(sorted, func(i, j int) bool {
-		return sorted[i].Value > sorted[j].Value
+	slices.SortFunc(sorted, func(a, b kv) int {
+		if c := cmp.Compare(b.Value, a.Value); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Key, b.Key)
 	})
 
 	for _, item := range sorted {

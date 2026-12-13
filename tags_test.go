@@ -1,6 +1,7 @@
 package main
 
 import (
+	"reflect"
 	"testing"
 )
 
@@ -252,6 +253,67 @@ func TestParseOSMDistance(t *testing.T) {
 	}
 }
 
+func TestParseRouteTypes(t *testing.T) {
+	tests := []struct {
+		name     string
+		input    string
+		expected []string
+	}{
+		{"Einzelwert hiking", "hiking", []string{"hiking"}},
+		{"Einzelwert foot erhalten", "foot", []string{"foot"}},
+		{"Kombi-Route Wandern und Rad", "hiking;bicycle", []string{"hiking", "bicycle"}},
+		{"Kombi-Route mit Leerzeichen", " bicycle ; mtb ; horse ", []string{"bicycle", "mtb", "horse"}},
+		{"Deduplizierung foot und hiking", "foot;hiking", []string{"hiking"}},
+		{"Deduplizierung hiking und walking", "hiking;walking", []string{"hiking"}},
+		{"Deduplizierung ski und piste", "ski;piste", []string{"piste"}},
+		{"Ungültigen Typ ignorieren", "bus;hiking;train", []string{"hiking"}},
+		{"Nur ungültige Typen", "bus;tram", nil},
+		{"Leerstring", "  ", nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := parseRouteTypes(tt.input)
+			if !reflect.DeepEqual(got, tt.expected) {
+				t.Errorf("parseRouteTypes(%q) = %v; erwartet: %v", tt.input, got, tt.expected)
+			}
+		})
+	}
+}
+
+func TestNormalizePisteTags(t *testing.T) {
+	if got := normalizePisteType("nordic;hike"); got != "nordic" {
+		t.Errorf("normalizePisteType() = %q, erwartet: %q", got, "nordic")
+	}
+	if got := normalizePisteType("invalid"); got != "" {
+		t.Errorf("normalizePisteType(invalid) = %q, erwartet leer", got)
+	}
+	if got := normalizePisteDifficulty("Intermediate"); got != "intermediate" {
+		t.Errorf("normalizePisteDifficulty() = %q, erwartet: %q", got, "intermediate")
+	}
+	if got := normalizePisteGrooming("classic;skating"); got != "classic+skating" {
+		t.Errorf("normalizePisteGrooming(classic;skating) = %q, erwartet: %q", got, "classic+skating")
+	}
+	if got := normalizePisteGrooming("skating; classic"); got != "classic+skating" {
+		t.Errorf("normalizePisteGrooming(skating; classic) = %q, erwartet: %q", got, "classic+skating")
+	}
+}
+
+func TestIsInactiveRouteState(t *testing.T) {
+	if !isInactiveRouteState("proposed") {
+		t.Error("expected proposed to be inactive")
+	}
+	if !isInactiveRouteState("alternate;proposed") {
+		t.Error("expected alternate;proposed to be inactive")
+	}
+	if !isInactiveRouteState("construction") {
+		t.Error("expected construction to be inactive")
+	}
+	if isInactiveRouteState("alternate") {
+		t.Error("expected alternate to be active")
+	}
+}
+
 func TestCalculateRouteMinZoom(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -263,12 +325,19 @@ func TestCalculateRouteMinZoom(t *testing.T) {
 	}{
 		{"Internationaler Wanderweg", "iwn", "", "hiking", false, 6},
 		{"Nationaler Radweg D-Netz", "ncn", "", "bicycle", false, 6},
+		{"Nationaler Reitweg", "nhn", "", "horse", false, 6},
+		{"Internationaler Skateweg", "iin", "", "inline_skates", false, 6},
 		{"Regionaler Radweg", "rcn", "", "bicycle", false, 9},
 		{"Lokaler Wanderweg", "lwn", "", "hiking", false, 11},
 		{"Knotennetzwerk Vorrang", "rcn", "", "bicycle", true, 11},
 		{"Superroute Vererbung ncn auf rcn", "rcn", "ncn", "bicycle", false, 6},
+		{"Mehrfach-Supernetz höchstes gewinnt", "lcn", "rcn; ncn", "bicycle", false, 6},
 		{"Unbekanntes Netzwerk MTB", "", "", "mtb", false, 11},
+		{"Unbekanntes Netzwerk Piste", "", "", "piste", false, 11},
 		{"Unbekanntes Netzwerk Standard", "", "", "hiking", false, 12},
+		{"Kein Substring-Match bei Berlin (lin)", "Berlin", "", "hiking", false, 12},
+		{"Kein Substring-Match bei Thüringen (rin)", "Thüringen", "", "hiking", false, 12},
+		{"Kein Substring-Match bei Radring (rin)", "Radring", "", "bicycle", false, 12},
 	}
 
 	for _, tt := range tests {
@@ -279,5 +348,35 @@ func TestCalculateRouteMinZoom(t *testing.T) {
 					tt.network, tt.superNetwork, tt.routeType, tt.isNodeNetwork, got, tt.expected)
 			}
 		})
+	}
+}
+
+func TestNodeEndpointAndConnectionRefs(t *testing.T) {
+	validEndpoints := []string{"1", "01", "93", "999", "12a", "K1", "KP01"}
+	for _, s := range validEndpoints {
+		if !isNodeEndpointRef(s) {
+			t.Errorf("isNodeEndpointRef(%q) = false, erwartet: true", s)
+		}
+	}
+
+	invalidEndpoints := []string{"", "Bonn", "Ulm", "2024", "42PB1580", "12-3"}
+	for _, s := range invalidEndpoints {
+		if isNodeEndpointRef(s) {
+			t.Errorf("isNodeEndpointRef(%q) = true, erwartet: false", s)
+		}
+	}
+
+	validPairs := []string{"01-02", "12 - 34", "12–34", "K1—K2", "12a-14b"}
+	for _, s := range validPairs {
+		if !isNodeToNodeRef(s) {
+			t.Errorf("isNodeToNodeRef(%q) = false, erwartet: true", s)
+		}
+	}
+
+	invalidPairs := []string{"", "Bonn-Ulm", "2024-2025", "01--02", "01-02-03", "-01-02", "01-"}
+	for _, s := range invalidPairs {
+		if isNodeToNodeRef(s) {
+			t.Errorf("isNodeToNodeRef(%q) = true, erwartet: false", s)
+		}
 	}
 }

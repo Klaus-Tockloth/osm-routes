@@ -1,7 +1,7 @@
 # github.com/DataDog/czlib v0.0.0-20260429183542-0a71558fab14
 ## explicit; go 1.14
 github.com/DataDog/czlib
-# github.com/paulmach/orb v0.13.0
+# github.com/paulmach/orb v0.14.0
 ## explicit; go 1.18
 github.com/paulmach/orb
 github.com/paulmach/orb/geo
@@ -17,8 +17,8 @@ github.com/paulmach/osm/osmpbf/internal/osmpbf
 # github.com/paulmach/protoscan v0.2.1
 ## explicit; go 1.15
 github.com/paulmach/protoscan
-# go.mongodb.org/mongo-driver/v2 v2.8.2
-## explicit; go 1.19
+# go.mongodb.org/mongo-driver/v2 v2.10.2
+## explicit; go 1.25.0
 go.mongodb.org/mongo-driver/v2/bson
 go.mongodb.org/mongo-driver/v2/internal/binaryutil
 go.mongodb.org/mongo-driver/v2/internal/bsoncoreutil

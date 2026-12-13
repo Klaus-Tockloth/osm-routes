@@ -25,7 +25,9 @@ func writeRoutesStream(outPath string, routes []RouteInfo, wayNodeMap map[int64]
 	rBuf := bufio.NewWriterSize(rFile, 1024*1024)
 	rEnc := json.NewEncoder(rBuf)
 
-	for _, route := range routes {
+	for i := range routes {
+		route := &routes[i]
+
 		geom, origCount, stitchedCount, totalPts := assembleRouteGeometry(route.WayIDs, wayNodeMap, nodeCoords)
 		if geom == nil {
 			stats.RoutesSkipped++
@@ -37,16 +39,22 @@ func writeRoutesStream(outPath string, routes []RouteInfo, wayNodeMap map[int64]
 		stats.TotalDistanceKm += lengthKm
 		minZoom := calculateRouteMinZoom(route.Network, route.SuperrouteNetwork, route.RouteType, route.IsNodeNetwork)
 
+		osmID := strconv.FormatInt(route.ID, 10)
+		if route.OSMType == "way" {
+			osmID = "w" + osmID
+		}
+
 		feat := geojson.NewFeature(geom)
 		feat.Properties["feature_type"] = "route"
-		feat.Properties["osm_id"] = strconv.FormatInt(route.ID, 10)
+		feat.Properties["osm_id"] = osmID
 		feat.Properties["route"] = route.RouteType
 		feat.Properties["network"] = route.Network
 		feat.Properties["is_node_network"] = route.IsNodeNetwork
 		feat.Properties["minzoom"] = minZoom
 		feat.Properties["length_km"] = lengthKm
-
+		setPropertyIfNotEmpty(feat.Properties, "bbox", formatBBox(geom.Bound()))
 		setPropertyIfNotEmpty(feat.Properties, "ref", route.Ref)
+
 		setPropertyIfNotEmpty(feat.Properties, "name", route.Name)
 		setPropertyIfNotEmpty(feat.Properties, "note", route.Note)
 		setPropertyIfNotEmpty(feat.Properties, "superroute_ref", route.SuperrouteRef)
@@ -65,6 +73,9 @@ func writeRoutesStream(outPath string, routes []RouteInfo, wayNodeMap map[int64]
 		setPropertyIfNotEmpty(feat.Properties, "mtb_scale", route.MtbScale)
 		setPropertyIfNotEmpty(feat.Properties, "wheelchair", route.Wheelchair)
 		setPropertyIfNotEmpty(feat.Properties, "state", route.State)
+		setPropertyIfNotEmpty(feat.Properties, "piste_type", route.PisteType)
+		setPropertyIfNotEmpty(feat.Properties, "piste_difficulty", route.PisteDifficulty)
+		setPropertyIfNotEmpty(feat.Properties, "piste_grooming", route.PisteGrooming)
 		setPropertyIfNotEmpty(feat.Properties, "website", route.Website)
 		setPropertyIfNotEmpty(feat.Properties, "wikidata", route.Wikidata)
 		setPropertyIfNotEmpty(feat.Properties, "wikipedia", route.Wikipedia)
@@ -103,7 +114,9 @@ func writeJunctionsStream(outPath string, junctionNodes []NodeJunctionInfo, stat
 	jBuf := bufio.NewWriterSize(jFile, 1024*1024)
 	jEnc := json.NewEncoder(jBuf)
 
-	for _, junc := range junctionNodes {
+	for i := range junctionNodes {
+		junc := &junctionNodes[i]
+
 		feat := geojson.NewFeature(junc.Point)
 		feat.Properties["feature_type"] = "junction"
 		feat.Properties["osm_id"] = strconv.FormatInt(junc.ID, 10)
@@ -129,28 +142,29 @@ func writeJunctionsStream(outPath string, junctionNodes []NodeJunctionInfo, stat
 	return nil
 }
 
-// calculateRouteMinZoom bestimmt die minimale Zoomstufe basierend auf der Netzwerkebene.
+// calculateRouteMinZoom bestimmt die minimale Zoomstufe über exaktes Token-Matching der Netzwerkebene.
 func calculateRouteMinZoom(network, superNetwork, routeType string, isNodeNetwork bool) int {
 	if isNodeNetwork {
 		return 11
 	}
 
 	netScore := func(net string) int {
-		net = strings.ToLower(net)
-		switch {
-		case strings.Contains(net, "iwn") || strings.Contains(net, "icn"):
-			return 6
-		case strings.Contains(net, "nwn") || strings.Contains(net, "ncn"):
-			return 6
-		case strings.Contains(net, "rwn") || strings.Contains(net, "rcn") ||
-			strings.Contains(net, "rhn") || strings.Contains(net, "rin"):
-			return 9
-		case strings.Contains(net, "lwn") || strings.Contains(net, "lcn") ||
-			strings.Contains(net, "lhn") || strings.Contains(net, "lin"):
-			return 11
-		default:
-			return 12
+		best := 12
+		for _, tok := range extractNetworkTokens(net) {
+			score := 12
+			switch tok {
+			case "iwn", "icn", "ihn", "iin", "nwn", "ncn", "nhn", "nin":
+				score = 6
+			case "rwn", "rcn", "rhn", "rin":
+				score = 9
+			case "lwn", "lcn", "lhn", "lin":
+				score = 11
+			}
+			if score < best {
+				best = score
+			}
 		}
+		return best
 	}
 
 	zLocal := netScore(network)
@@ -161,7 +175,7 @@ func calculateRouteMinZoom(network, superNetwork, routeType string, isNodeNetwor
 		minZ = zSuper
 	}
 
-	if minZ == 12 && routeType == "mtb" {
+	if minZ == 12 && (routeType == "mtb" || routeType == "piste" || routeType == "ski") {
 		return 11
 	}
 	return minZ
@@ -173,4 +187,24 @@ func setPropertyIfNotEmpty(props geojson.Properties, key, val string) {
 	if clean != "" {
 		props[key] = clean
 	}
+}
+
+func normalizeZero(v float64) float64 {
+	if v == 0 {
+		return 0
+	}
+	return v
+}
+
+// formatBBox formatiert eine Bounding-Box nach außen gerundet (4 Nachkommastellen)
+// als kompakten CSV-String "minLon,minLat,maxLon,maxLat" für MVT/MapLibre fitBounds.
+func formatBBox(b orb.Bound) string {
+	if b.IsEmpty() {
+		return ""
+	}
+	minLon := normalizeZero(max(math.Floor(b.Min[0]*1e4)/1e4, -180))
+	minLat := normalizeZero(max(math.Floor(b.Min[1]*1e4)/1e4, -90))
+	maxLon := normalizeZero(min(math.Ceil(b.Max[0]*1e4)/1e4, 180))
+	maxLat := normalizeZero(min(math.Ceil(b.Max[1]*1e4)/1e4, 90))
+	return fmt.Sprintf("%.4f,%.4f,%.4f,%.4f", minLon, minLat, maxLon, maxLat)
 }

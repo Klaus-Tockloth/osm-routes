@@ -6,9 +6,10 @@ import (
 	"github.com/paulmach/orb"
 )
 
-// RouteInfo speichert Attribute und Way-IDs einer Routen-Relation.
+// RouteInfo speichert Attribute und Way-IDs einer Routen-Relation oder eines Pisten-Waysets.
 type RouteInfo struct {
 	ID                 int64
+	OSMType            string // "relation" (Standard) oder "way" (Standalone-Pisten-Wayset)
 	RouteType          string
 	Network            string
 	Ref                string
@@ -33,6 +34,9 @@ type RouteInfo struct {
 	MtbScale           string
 	Wheelchair         string
 	State              string
+	PisteType          string
+	PisteDifficulty    string
+	PisteGrooming      string
 	WayIDs             []int64
 
 	// Superrouten-Attribute (geerbt von übergeordneten Relationen)
@@ -62,8 +66,9 @@ type RouteStats struct {
 	DurationPass1      time.Duration
 	TotalRelationsRead int
 	ValidRoutesFound   int
-	SuperroutesFound   int // Relationen mit Sub-Relationen (Attribute vererbt, nicht als Geometrie exportiert)
-	LeafRoutesFound    int // Tatsächlich exportierte Routen-Relationen mit eigenen Wegen
+	SuperroutesFound   int // Relationen mit Sub-Relationen (Attribute vererbt)
+	HybridSuperroutes  int // Superrouten mit zusätzlichen verwaisten direkten Ways
+	LeafRoutesFound    int // Exportierbare Routen-Einträge (inkl. Mehrfach-Modi & Waysets)
 	NodeNetworkRoutes  int
 	InvalidRoutesFound int
 	RouteTypes         map[string]int
@@ -71,11 +76,13 @@ type RouteStats struct {
 	TotalWayMemberRefs int
 	UniqueWayIDsNeeded int
 
-	// Pass 2: Ways
+	// Pass 2: Ways & Standalone-Pisten
 	DurationPass2       time.Duration
 	TotalWaysRead       int
 	WaysResolved        int
 	WaysMissing         int
+	StandalonePisteWays int
+	PisteWaysetsCreated int
 	TotalNodeMemberRefs int
 	UniqueNodeIDsNeeded int
 
@@ -108,8 +115,42 @@ type segment struct {
 
 // rawRelation speichert Zwischendaten von Relationen zur hierarchischen Auflösung.
 type rawRelation struct {
-	info      RouteInfo
-	subRelIDs []int64
+	relType    string
+	routeTypes []string
+	info       RouteInfo
+	subRelIDs  []int64
+}
+
+// pisteMeta speichert normalisierte Wintersport-Tags eines Ways für Relation-Backfill.
+type pisteMeta struct {
+	pisteType       string
+	pisteDifficulty string
+	pisteGrooming   string
+}
+
+// pisteWaysetKey gruppiert Standalone-Pisten-Ways mit identischen Kernattributen.
+type pisteWaysetKey struct {
+	pisteType       string
+	pisteDifficulty string
+	pisteGrooming   string
+	name            string
+	ref             string
+	colour          string
+	symbol          string
+	operator        string
+	state           string
+}
+
+// pisteWayEntry repräsentiert einen einzelnen Standalone-Piste-Way vor der Wayset-Aggregation.
+type pisteWayEntry struct {
+	wayID              int64
+	key                pisteWaysetKey
+	description        string
+	officialDistance   string
+	officialDistanceKm float64
+	website            string
+	wikidata           string
+	wikipedia          string
 }
 
 // newRouteStats initialisiert einen neuen Statistik-Container.
